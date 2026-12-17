@@ -1,96 +1,14 @@
 import SwiftUI
 import Combine
 import ServiceManagement
+import SQLite3
 
-// Keep the original day counts for previously saved schedules.
-enum Schedule: Int, Codable, CaseIterable, Sendable {
-    case once = 0, fiveHours = 5, daily = 1, weekly = 7, monthly = 30
-
-    var label: String {
-        switch self {
-        case .once: return "Once"
-        case .fiveHours: return "Every 5 hours"
-        case .daily: return "Every 24 hours"
-        case .weekly: return "Every 7 days"
-        case .monthly: return "Monthly"
-        }
-    }
-
-    func next(from start: Date, after now: Date) -> Date {
-        switch self {
-        case .once: return start
-        case .monthly:
-            let calendar = Calendar.current
-            var months = max(1, calendar.dateComponents([.month], from: start, to: now).month ?? 1)
-            while let date = calendar.date(byAdding: .month, value: months, to: start) {
-                if date > now { return date }
-                months += 1
-            }
-            return start
-        case .fiveHours, .daily, .weekly:
-            let seconds: Double = self == .fiveHours ? 18000 : self == .daily ? 86400 : 604800
-            let cycles = floor(now.timeIntervalSince(start) / seconds) + 1
-            return start.addingTimeInterval(cycles * seconds)
-        }
-    }
-}
-
-struct Limit: Codable, Identifiable, Sendable {
-    var id = UUID()
-    var name = ""
-    var left = 100.0
-    var reset = Date().addingTimeInterval(604800)
-    var period = Schedule.weekly
-    var monthlyAnchor: Date?
-    var unlimited = false
-
-    enum CodingKeys: String, CodingKey {
-        case id, name, left, reset, period, monthlyAnchor, unlimited
-    }
-
-    init(
-        id: UUID = UUID(),
-        name: String = "",
-        left: Double = 100.0,
-        reset: Date = Date().addingTimeInterval(604800),
-        period: Schedule = .weekly,
-        monthlyAnchor: Date? = nil,
-        unlimited: Bool = false
-    ) {
-        self.id = id
-        self.name = name
-        self.left = left
-        self.reset = reset
-        self.period = period
-        self.monthlyAnchor = monthlyAnchor
-        self.unlimited = unlimited
-    }
-
-    init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
-        name = try container.decodeIfPresent(String.self, forKey: .name) ?? ""
-        left = try container.decodeIfPresent(Double.self, forKey: .left) ?? 100.0
-        reset = try container.decodeIfPresent(Date.self, forKey: .reset) ?? Date().addingTimeInterval(604800)
-        period = try container.decodeIfPresent(Schedule.self, forKey: .period) ?? .weekly
-        monthlyAnchor = try container.decodeIfPresent(Date.self, forKey: .monthlyAnchor)
-        unlimited = try container.decodeIfPresent(Bool.self, forKey: .unlimited) ?? false
-    }
-
-    func current(_ now: Date) -> Limit {
-        guard period != .once, reset <= now else { return self }
-        var next = self
-        let anchor = period == .monthly ? monthlyAnchor ?? reset : reset
-        next.reset = period.next(from: anchor, after: now)
-        next.left = 100
-        return next
-    }
-}
-
-struct MetricRow: Identifiable, Sendable {
-    let id: String
-    let label: String
-    let value: String
+struct Limit: Identifiable, Sendable {
+    var id: String { name }
+    let name: String
+    let left: Double
+    let reset: Date
+    var unlimited: Bool = false
 }
 
 struct ProviderSection: Identifiable, Sendable {
@@ -99,16 +17,23 @@ struct ProviderSection: Identifiable, Sendable {
     var badge: String?
     var stamp: Date?
     var limits: [Limit] = []
-    var metrics: [MetricRow] = []
     var note: String?
     var isAvailable = false
 }
 
+struct Agent: Identifiable, Sendable {
+    let id: String
+    let detail: String
+    let kind: String
+}
+
 struct Snapshot: Sendable {
     var sections: [ProviderSection] = []
-    var manualOnlyApps: [String] = []
+    var agents: [Agent] = []
     var updatedAt = Date()
 }
+
+// MARK: - Formatting & Process Helpers
 
 func countdown(_ date: Date, _ now: Date) -> String {
     let minutes = Int(ceil(date.timeIntervalSince(now) / 60))
@@ -116,6 +41,12 @@ func countdown(_ date: Date, _ now: Date) -> String {
     if minutes >= 1440 { return "\(minutes / 1440)d \(minutes / 60 % 24)h" }
     if minutes >= 60 { return "\(minutes / 60)h \(minutes % 60)m" }
     return "\(minutes)m"
+}
+
+func formatTokens(_ count: Int64) -> String {
+    if count >= 1_000_000 { return String(format: "%.1fM", Double(count) / 1_000_000) }
+    if count >= 1_000 { return String(format: "%.1fK", Double(count) / 1_000) }
+    return "\(count)"
 }
 
 func parseISO8601(_ value: String) -> Date? {
@@ -132,6 +63,59 @@ func parseISO8601(_ value: String) -> Date? {
     day.timeZone = TimeZone(secondsFromGMT: 0)
     day.dateFormat = "yyyy-MM-dd"
     return day.date(from: value)
+}
+
+func iso8601String(_ date: Date) -> String {
+    let formatter = ISO8601DateFormatter()
+    formatter.formatOptions = [.withInternetDateTime]
+    return formatter.string(from: date)
+}
+
+func findExecutable(named name: String, extraPaths: [String] = []) -> String? {
+    let manager = FileManager.default
+    let pathEntries = (ProcessInfo.processInfo.environment["PATH"] ?? "")
+        .split(separator: ":")
+        .map { String($0) + "/" + name }
+    for candidate in extraPaths + pathEntries {
+        if manager.isExecutableFile(atPath: candidate) {
+            return candidate
+        }
+    }
+    return nil
+}
+
+func runCommand(_ executable: String, arguments: [String], timeout: TimeInterval = 5.0) -> (status: Int32, stdout: Data, stderr: Data) {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: executable)
+    process.arguments = arguments
+    var env = ProcessInfo.processInfo.environment
+    let basePath = env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
+    env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + basePath
+    process.environment = env
+
+    let outPipe = Pipe()
+    let errPipe = Pipe()
+    process.standardOutput = outPipe
+    process.standardError = errPipe
+
+    do {
+        try process.run()
+    } catch {
+        return (-1, Data(), Data(error.localizedDescription.utf8))
+    }
+
+    let semaphore = DispatchSemaphore(value: 0)
+    process.terminationHandler = { _ in semaphore.signal() }
+
+    if semaphore.wait(timeout: .now() + timeout) == .timedOut {
+        process.terminate()
+        _ = semaphore.wait(timeout: .now() + 0.5)
+        return (-2, Data(), Data("Timed out".utf8))
+    }
+
+    let stdout = outPipe.fileHandleForReading.readDataToEndOfFile()
+    let stderr = errPipe.fileHandleForReading.readDataToEndOfFile()
+    return (process.terminationStatus, stdout, stderr)
 }
 
 // MARK: - Codex Provider
@@ -157,11 +141,12 @@ enum CodexReader {
         }
 
         var latestStamp: Date?
-        var limitsByID: [String: (stamp: Date, limits: [Limit], badge: String?, metrics: [MetricRow])] = [:]
+        var allLimits: [Limit] = []
+        var planBadge: String?
         let marker = Data("\"rate_limits\"".utf8)
 
         for (file, modified) in candidates.sorted(by: { $0.1 > $1.1 }).prefix(12) {
-            if let stamp = latestStamp, modified < stamp, limitsByID["codex"] != nil { break }
+            if let stamp = latestStamp, modified < stamp { break }
             guard let handle = try? FileHandle(forReadingFrom: file) else { continue }
             defer { try? handle.close() }
             guard let size = try? handle.seekToEnd() else { continue }
@@ -185,12 +170,9 @@ enum CodexReader {
                           let stamp = parseISO8601(time),
                           let payload = event["payload"] as? [String: Any],
                           let rates = payload["rate_limits"] as? [String: Any],
-                          let limitID = rates["limit_id"] as? String else { continue }
+                          rates["limit_id"] as? String == "codex",
+                          stamp > (latestStamp ?? .distantPast) else { continue }
 
-                    if let existing = limitsByID[limitID], stamp <= existing.stamp { continue }
-
-                    let limitName = (rates["limit_name"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-                    let prefix = limitID == "codex" ? "" : "\(limitName ?? limitID) "
                     let windows = ["primary", "secondary"].compactMap { key -> Limit? in
                         guard let window = rates[key] as? [String: Any],
                               let used = window["used_percent"] as? Double,
@@ -198,84 +180,498 @@ enum CodexReader {
                               let length = window["window_minutes"] as? Int else { return nil }
                         let base = length == 10080 ? "Weekly" : length % 60 == 0 ? "\(length / 60)-hour" : "\(length) min"
                         return Limit(
-                            name: prefix + base,
+                            name: base,
                             left: min(100, max(0, 100 - used)),
-                            reset: Date(timeIntervalSince1970: end),
-                            period: .once
+                            reset: Date(timeIntervalSince1970: end)
                         )
                     }
                     guard !windows.isEmpty else { continue }
 
-                    let plan = (rates["plan_type"] as? String).flatMap { $0.isEmpty ? nil : $0.capitalized }
-                    var metrics: [MetricRow] = []
-                    if let credits = rates["credits"] as? [String: Any] {
-                        let unlimited = credits["unlimited"] as? Bool ?? false
-                        let hasCredits = credits["has_credits"] as? Bool ?? false
-                        let balance = credits["balance"] as? String ?? "0"
-                        if unlimited {
-                            metrics.append(MetricRow(id: "\(limitID)-credits", label: "Credits", value: "Unlimited"))
-                        } else if hasCredits, balance != "0" {
-                            metrics.append(MetricRow(id: "\(limitID)-credits", label: "Credits", value: balance))
-                        }
-                    }
-
-                    limitsByID[limitID] = (stamp, windows, plan, metrics)
-                    if latestStamp == nil || stamp > latestStamp! { latestStamp = stamp }
-                    if limitID == "codex" { break scan }
+                    latestStamp = stamp
+                    allLimits = windows.sorted { $0.reset > $1.reset }
+                    planBadge = (rates["plan_type"] as? String).flatMap { $0.isEmpty ? nil : $0.capitalized }
+                    break scan
                 }
             }
         }
 
-        let orderedKeys = limitsByID.keys.sorted { ($0 == "codex" ? 0 : 1, $0) < ($1 == "codex" ? 0 : 1, $1) }
-        let allLimits = orderedKeys.flatMap { limitsByID[$0]?.limits ?? [] }
-        let allMetrics = orderedKeys.flatMap { limitsByID[$0]?.metrics ?? [] }
-        let badge = orderedKeys.compactMap { limitsByID[$0]?.badge }.first
-        let installed = manager.fileExists(atPath: root.deletingLastPathComponent().path) || manager.fileExists(atPath: "/Applications/ChatGPT.app")
+        let installed = manager.fileExists(atPath: root.deletingLastPathComponent().path)
+            || manager.fileExists(atPath: "/Applications/ChatGPT.app")
 
         return ProviderSection(
             id: "codex",
             title: "Codex",
-            badge: badge,
+            badge: planBadge,
             stamp: latestStamp,
             limits: allLimits,
-            metrics: allMetrics,
-            note: allLimits.isEmpty ? "No recent local usage found in ~/.codex/sessions." : nil,
+            note: allLimits.isEmpty ? "No recent local usage found" : nil,
             isAvailable: installed || !allLimits.isEmpty
         )
     }
 }
+
+// MARK: - GitHub Copilot Provider
+
+enum CopilotReader {
+    static func read() -> ProviderSection {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let installed = FileManager.default.fileExists(atPath: home.appendingPathComponent(".copilot").path)
+
+        guard let gh = findExecutable(named: "gh", extraPaths: [
+            "/opt/homebrew/bin/gh",
+            "/usr/local/bin/gh",
+            "/usr/bin/gh"
+        ]) else {
+            return ProviderSection(
+                id: "copilot",
+                title: "GitHub Copilot",
+                note: "Install gh and run 'gh auth login' for live quota",
+                isAvailable: installed
+            )
+        }
+
+        let result = runCommand(gh, arguments: ["api", "/copilot_internal/user"], timeout: 10.0)
+        guard result.status == 0, !result.stdout.isEmpty else {
+            let errText = String(data: result.stderr, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let note: String
+            if errText.localizedCaseInsensitiveContains("auth") || errText.localizedCaseInsensitiveContains("401") || errText.localizedCaseInsensitiveContains("login") {
+                note = "Run 'gh auth login' to sync live quota"
+            } else if result.status == -2 {
+                note = "Copilot API request timed out"
+            } else {
+                note = "Unable to sync Copilot quota"
+            }
+            return ProviderSection(
+                id: "copilot",
+                title: "GitHub Copilot",
+                note: note,
+                isAvailable: installed
+            )
+        }
+
+        return parse(data: result.stdout, installed: true)
+    }
+
+    static func parse(data: Data, installed: Bool = true) -> ProviderSection {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return ProviderSection(
+                id: "copilot",
+                title: "GitHub Copilot",
+                note: "Unexpected response from Copilot API",
+                isAvailable: installed
+            )
+        }
+
+        let sku = (root["access_type_sku"] as? String) ?? ""
+        let planRaw = (root["copilot_plan"] as? String) ?? ""
+        let badge: String? = sku.contains("free") ? "Free" : (planRaw.isEmpty ? nil : planRaw.capitalized)
+
+        let defaultReset = (root["quota_reset_date_utc"] as? String).flatMap(parseISO8601)
+            ?? (root["quota_reset_date"] as? String).flatMap(parseISO8601)
+            ?? Date().addingTimeInterval(86400 * 30)
+
+        let snapshots = root["quota_snapshots"] as? [String: Any] ?? [:]
+        let buckets: [(key: String, title: String)] = [
+            ("chat", "Chat"),
+            ("completions", "Completions"),
+            ("premium_interactions", "Premium")
+        ]
+
+        var limits: [Limit] = []
+        var latestStamp: Date?
+
+        for (key, title) in buckets {
+            guard let item = snapshots[key] as? [String: Any] else { continue }
+            let hasQuota = item["has_quota"] as? Bool ?? false
+            let unlimited = item["unlimited"] as? Bool ?? false
+            let entitlement = (item["entitlement"] as? NSNumber)?.intValue ?? 0
+            guard hasQuota || unlimited || entitlement > 0 else { continue }
+
+            let remaining = (item["remaining"] as? NSNumber)?.intValue ?? 0
+            let percent = (item["percent_remaining"] as? NSNumber)?.doubleValue ?? (unlimited ? 100.0 : 0.0)
+            let reset = (item["quota_reset_at"] as? NSNumber).flatMap {
+                $0.doubleValue > 0 ? Date(timeIntervalSince1970: $0.doubleValue) : nil
+            } ?? defaultReset
+
+            if let stampStr = item["timestamp_utc"] as? String, let stamp = parseISO8601(stampStr) {
+                if latestStamp == nil || stamp > latestStamp! { latestStamp = stamp }
+            }
+
+            let label = unlimited
+                ? "\(title) (Unlimited)"
+                : (entitlement > 0 ? "\(title) (\(remaining)/\(entitlement))" : title)
+
+            limits.append(Limit(
+                name: label,
+                left: unlimited ? 100 : min(100, max(0, percent)),
+                reset: reset,
+                unlimited: unlimited
+            ))
+        }
+
+        return ProviderSection(
+            id: "copilot",
+            title: "GitHub Copilot",
+            badge: badge,
+            stamp: latestStamp ?? Date(),
+            limits: limits,
+            note: limits.isEmpty ? "No active quota buckets" : nil,
+            isAvailable: installed || !limits.isEmpty
+        )
+    }
+}
+
+// MARK: - Claude Provider
+
+enum ClaudeReader {
+    static func read() -> ProviderSection {
+        let fm = FileManager.default
+        let supportDir = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Claude")
+        let historyFile = supportDir.appendingPathComponent("plan-usage-history.json")
+        let installed = fm.fileExists(atPath: "/Applications/Claude.app")
+            || fm.fileExists(atPath: supportDir.path)
+            || fm.fileExists(atPath: fm.homeDirectoryForCurrentUser.appendingPathComponent(".claude").path)
+
+        guard let data = try? Data(contentsOf: historyFile) else {
+            return ProviderSection(
+                id: "claude",
+                title: "Claude",
+                note: installed ? "Open Claude usage menu to cache quota" : nil,
+                isAvailable: installed
+            )
+        }
+
+        return parse(data: data, installed: installed)
+    }
+
+    static func parse(data: Data, installed: Bool = true) -> ProviderSection {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let samples = root["samples"] as? [[String: Any]] else {
+            return ProviderSection(
+                id: "claude",
+                title: "Claude",
+                note: "Claude usage cache unreadable",
+                isAvailable: installed
+            )
+        }
+
+        let sorted = samples.sorted {
+            (($0["t"] as? NSNumber)?.doubleValue ?? 0) > (($1["t"] as? NSNumber)?.doubleValue ?? 0)
+        }
+
+        var latestStamp: Date?
+        var limits: [Limit] = []
+
+        if let latest = sorted.first {
+            if let ms = (latest["t"] as? NSNumber)?.doubleValue, ms > 0 {
+                latestStamp = Date(timeIntervalSince1970: ms / 1000.0)
+            }
+            if let usage = latest["u"] as? [String: Any], !usage.isEmpty {
+                let nameMap: [String: String] = [
+                    "five_hour": "5-hour",
+                    "seven_day": "Weekly",
+                    "seven_day_sonnet": "Weekly (Sonnet)",
+                    "seven_day_opus": "Weekly (Opus)",
+                    "extra_usage": "Extra usage"
+                ]
+                let ordered = ["five_hour", "seven_day", "seven_day_sonnet", "seven_day_opus"]
+                let keys = ordered.filter { usage[$0] != nil } + usage.keys.filter { !ordered.contains($0) }.sorted()
+
+                for key in keys {
+                    guard let entry = usage[key] as? [String: Any] else { continue }
+                    let leftValue: Double?
+                    if let remaining = (entry["percent_remaining"] as? NSNumber)?.doubleValue ?? (entry["remaining_percent"] as? NSNumber)?.doubleValue {
+                        leftValue = remaining
+                    } else if let utilization = (entry["utilization"] as? NSNumber)?.doubleValue {
+                        leftValue = 100.0 - utilization
+                    } else {
+                        leftValue = nil
+                    }
+                    guard let left = leftValue else { continue }
+
+                    let resetDate: Date
+                    if let resetStr = entry["resets_at"] as? String, let parsed = parseISO8601(resetStr) {
+                        resetDate = parsed
+                    } else if let resetNum = (entry["resets_at"] as? NSNumber)?.doubleValue, resetNum > 0 {
+                        resetDate = Date(timeIntervalSince1970: resetNum > 10_000_000_000 ? resetNum / 1000.0 : resetNum)
+                    } else {
+                        resetDate = Date().addingTimeInterval(key.contains("five") ? 18000 : 604800)
+                    }
+
+                    let title = nameMap[key] ?? key.replacingOccurrences(of: "_", with: " ").capitalized
+                    limits.append(Limit(
+                        name: title,
+                        left: min(100, max(0, left)),
+                        reset: resetDate
+                    ))
+                }
+            }
+        }
+
+        return ProviderSection(
+            id: "claude",
+            title: "Claude",
+            stamp: latestStamp,
+            limits: limits,
+            note: limits.isEmpty ? "Open Claude usage menu to sync quota" : nil,
+            isAvailable: installed || !limits.isEmpty
+        )
+    }
+}
+
+// MARK: - Coding Agent Discovery
+
+enum Discovery {
+    static func sqliteMetrics(_ url: URL, query: String) -> (Int64, Int64)? {
+        var db: OpaquePointer?
+        guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else {
+            if db != nil { sqlite3_close(db) }
+            return nil
+        }
+        defer { sqlite3_close(db) }
+
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(db, query, -1, &statement, nil) == SQLITE_OK else { return nil }
+        defer { sqlite3_finalize(statement) }
+
+        guard sqlite3_step(statement) == SQLITE_ROW else { return nil }
+        return (sqlite3_column_int64(statement, 0), sqlite3_column_int64(statement, 1))
+    }
+
+    static func agents(home: URL, system: URL = URL(fileURLWithPath: "/")) -> [Agent] {
+        let fm = FileManager.default
+        let paths = [home.appendingPathComponent("Applications"), system.appendingPathComponent("Applications")]
+        let bins = [
+            home.appendingPathComponent(".local/bin"),
+            home.appendingPathComponent(".opencode/bin"),
+            home.appendingPathComponent(".omlx/bin"),
+            system.appendingPathComponent("opt/homebrew/bin"),
+            system.appendingPathComponent("usr/local/bin")
+        ]
+
+        let definitions: [(name: String, appName: String?, command: String, relative: String, kind: String)] = [
+            ("Codex", "ChatGPT", "codex", ".codex/sessions", "cloud-quota"),
+            ("GitHub Copilot", nil, "copilot", ".copilot/session-store.db", "cloud-quota"),
+            ("Claude", "Claude", "claude", "Library/Application Support/Claude/plan-usage-history.json", "cloud-cache"),
+            ("Antigravity", "Antigravity", "agy", ".gemini/antigravity/conversations", "in-app-quota"),
+            ("OpenCode", nil, "opencode", ".local/share/opencode/opencode.db", "local-usage"),
+            ("oMLX", "oMLX", "omlx", ".omlx/stats.json", "local-usage"),
+            ("DeepSeek Harness", "DeepSeek Harness", "deepseek", "Library/Application Support/@deepseek-ai/dsh-desktop", "in-app-quota"),
+            ("Gemini CLI", nil, "gemini", ".gemini/config/config.json", "cli"),
+            ("Hermes", nil, "hermes", ".hermes", "cli"),
+            ("Grok", "Grok", "grok", ".grok", "cloud-quota"),
+            ("Ollama", "Ollama", "ollama", ".ollama", "local-usage"),
+            ("LM Studio", "LM Studio", "lms", ".lmstudio", "local-usage"),
+            ("Cursor", "Cursor", "cursor", "", "ide"),
+            ("Windsurf", "Windsurf", "windsurf", "", "ide"),
+            ("Aider", nil, "aider", "", "cli")
+        ]
+
+        return definitions.compactMap { name, appName, command, relative, kind in
+            let file = home.appendingPathComponent(relative)
+            let app = appName.flatMap { title in
+                paths.map { $0.appendingPathComponent(title + ".app") }.first { fm.fileExists(atPath: $0.path) }
+            }
+            let cli = bins.contains { fm.isExecutableFile(atPath: $0.appendingPathComponent(command).path) }
+            let dataExists = !relative.isEmpty && fm.fileExists(atPath: file.path)
+            guard app != nil || cli || dataExists else { return nil }
+
+            var detail = cli ? "CLI detected" : "Local data"
+            if let app {
+                detail = "Installed"
+                if let version = Bundle(url: app)?.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String {
+                    detail = "v" + version
+                }
+            }
+
+            switch command {
+            case "codex":
+                if let count = try? fm.contentsOfDirectory(atPath: file.path).count, count > 0 {
+                    detail = "Active · \(app != nil ? detail : "CLI")"
+                }
+            case "antigravity", "agy":
+                if let entries = try? fm.contentsOfDirectory(atPath: file.path) {
+                    let count = entries.filter { $0.hasSuffix(".db") || $0.hasSuffix(".pb") }.count
+                    if count > 0 {
+                        detail = "\(count) convos" + (detail.hasPrefix("v") ? " · \(detail)" : "")
+                    }
+                }
+            case "grok":
+                let sessions = file.appendingPathComponent("sessions")
+                if let files = fm.enumerator(at: sessions, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+                    var count = 0
+                    while let entry = files.nextObject() as? URL {
+                        if entry.lastPathComponent == "summary.json" { count += 1 }
+                    }
+                    detail = count == 1 ? "1 session" : "\(count) sessions"
+                }
+            case "opencode":
+                if let (sessions, tokens) = sqliteMetrics(file, query: "SELECT count(*), COALESCE(sum(tokens_input + tokens_output + tokens_reasoning), 0) FROM session_v2") {
+                    detail = "\(sessions) sess · \(formatTokens(tokens)) tok"
+                } else if let (sessions, _) = sqliteMetrics(file, query: "SELECT count(*), 0 FROM session") {
+                    detail = sessions == 1 ? "1 session" : "\(sessions) sessions"
+                }
+            case "copilot":
+                if let (sessions, tokens) = sqliteMetrics(file, query: "SELECT (SELECT count(*) FROM sessions), COALESCE((SELECT sum(input_tokens + output_tokens) FROM assistant_usage_events), 0)") {
+                    detail = tokens > 0 ? "\(sessions) sess · \(formatTokens(tokens)) tok" : "\(sessions) sessions"
+                } else if let entries = try? fm.contentsOfDirectory(atPath: home.appendingPathComponent(".copilot/session-state").path) {
+                    let count = entries.filter { UUID(uuidString: $0) != nil }.count
+                    if count > 0 { detail = count == 1 ? "1 session" : "\(count) sessions" }
+                }
+            case "omlx":
+                if let data = try? Data(contentsOf: file),
+                   let stats = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let requests = (stats["total_requests"] as? NSNumber)?.intValue {
+                    let prompt = (stats["total_prompt_tokens"] as? NSNumber)?.int64Value ?? 0
+                    let completion = (stats["total_completion_tokens"] as? NSNumber)?.int64Value ?? 0
+                    detail = prompt + completion > 0
+                        ? "\(requests.formatted()) req · \(formatTokens(prompt + completion)) tok"
+                        : "\(requests.formatted()) requests"
+                }
+            default:
+                break
+            }
+
+            return Agent(id: name, detail: detail, kind: kind)
+        }
+    }
+
+    static func scan(cachedRemote: [String: ProviderSection] = [:], forceRemote: Bool = true) -> Snapshot {
+        let now = Date()
+        var sections: [ProviderSection] = []
+
+        let codex = CodexReader.read()
+        if codex.isAvailable { sections.append(codex) }
+
+        let copilot: ProviderSection
+        if !forceRemote, let cached = cachedRemote["copilot"], let stamp = cached.stamp, now.timeIntervalSince(stamp) < 300 {
+            copilot = cached
+        } else {
+            copilot = CopilotReader.read()
+        }
+        if copilot.isAvailable { sections.append(copilot) }
+
+        let claude = ClaudeReader.read()
+        if claude.isAvailable { sections.append(claude) }
+
+        let detected = agents(home: FileManager.default.homeDirectoryForCurrentUser)
+        let snapshot = Snapshot(sections: sections, agents: detected, updatedAt: now)
+        Export.writeCache(snapshot, at: now)
+        return snapshot
+    }
+}
+
+// MARK: - JSON Export for Coding Agents & MCP
+
+enum Export {
+    struct LimitPayload: Codable {
+        let name: String
+        let leftPercent: Double
+        let resetAt: String
+        let resetsIn: String
+        let unlimited: Bool
+    }
+
+    struct ProviderPayload: Codable {
+        let id: String
+        let title: String
+        let badge: String?
+        let recordedAt: String?
+        let limits: [LimitPayload]
+        let note: String?
+    }
+
+    struct AgentPayload: Codable {
+        let name: String
+        let detail: String
+        let kind: String
+    }
+
+    struct SnapshotPayload: Codable {
+        let generatedAt: String
+        let menuPercent: String
+        let providers: [ProviderPayload]
+        let agents: [AgentPayload]
+    }
+
+    static func encode(_ snapshot: Snapshot, at now: Date = Date()) -> Data? {
+        let codexLimits = snapshot.sections.first(where: { $0.id == "codex" })?.limits ?? []
+        let payload = SnapshotPayload(
+            generatedAt: iso8601String(now),
+            menuPercent: Usage.label(codexLimits, at: now),
+            providers: snapshot.sections.map { section in
+                ProviderPayload(
+                    id: section.id,
+                    title: section.title,
+                    badge: section.badge,
+                    recordedAt: section.stamp.map(iso8601String),
+                    limits: section.limits.map { limit in
+                        LimitPayload(
+                            name: limit.name,
+                            leftPercent: (limit.left * 10).rounded() / 10,
+                            resetAt: iso8601String(limit.reset),
+                            resetsIn: limit.unlimited ? "Unlimited" : countdown(limit.reset, now),
+                            unlimited: limit.unlimited
+                        )
+                    },
+                    note: section.note
+                )
+            },
+            agents: snapshot.agents.map {
+                AgentPayload(name: $0.id, detail: $0.detail, kind: $0.kind)
+            }
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return try? encoder.encode(payload)
+    }
+
+    static func writeCache(_ snapshot: Snapshot, at now: Date = Date()) {
+        guard let data = encode(snapshot, at: now) else { return }
+        let fm = FileManager.default
+        let dir = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/QuotaGlass")
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let file = dir.appendingPathComponent("snapshot.json")
+        try? data.write(to: file, options: .atomic)
+    }
+}
+
+// MARK: - Observable State & App Entry Point
 
 @MainActor
 final class Usage: ObservableObject {
     @Published var snapshot = Snapshot()
     @Published var now = Date()
     @Published var busy = false
+    private var cachedRemote: [String: ProviderSection] = [:]
     private var timer: AnyCancellable?
 
     init() {
-        refresh()
+        refresh(forceRemote: true)
         timer = Timer.publish(every: 60, on: .main, in: .common).autoconnect()
-            .sink { [weak self] _ in self?.refresh() }
+            .sink { [weak self] _ in self?.refresh(forceRemote: false) }
     }
 
-    func refresh() {
+    func refresh(forceRemote: Bool = false) {
         now = Date()
         guard !busy else { return }
         busy = true
+        let remoteCache = cachedRemote
         Task {
-            let section = await Task.detached(priority: .utility) { CodexReader.read() }.value
-            snapshot = Snapshot(sections: [section], manualOnlyApps: [], updatedAt: now)
+            let result = await Task.detached(priority: .utility) {
+                Discovery.scan(cachedRemote: remoteCache, forceRemote: forceRemote)
+            }.value
+            snapshot = result
+            for section in result.sections where section.id == "copilot" {
+                cachedRemote[section.id] = section
+            }
             busy = false
         }
     }
 
-    static func label(_ limits: [Limit], at now: Date) -> String {
-        let active = limits.filter { $0.reset > now }
-        if let session = active.first(where: { $0.name == "5-hour" }) {
-            return "\(Int(session.left.rounded()))%"
-        }
-        if let week = active.first(where: { $0.name == "Weekly" }) {
-            return "W \(Int(week.left.rounded()))%"
+    nonisolated static func label(_ limits: [Limit], at now: Date) -> String {
+        if let week = limits.first(where: { $0.name == "Weekly" && $0.reset > now }) {
+            return "\(Int(week.left.rounded()))%"
         }
         return "–"
     }
@@ -286,20 +682,34 @@ struct Quota: App {
     @StateObject private var usage = Usage()
 
     init() {
-        if CommandLine.arguments.contains("--check") {
-            let limits = CodexReader.read().limits
-            print("Menu:", Usage.label(limits, at: Date()))
-            for limit in limits { print(limit.name, limit.left, countdown(limit.reset, Date())) }
-            exit(limits.isEmpty ? 1 : 0)
-        }
-        let defaults = UserDefaults.standard
-        if !defaults.bool(forKey: "checkedOriginalLimits") {
-            if defaults.data(forKey: "limits") == nil,
-               let data = defaults.persistentDomain(forName: "local.ayush.Quota")?["limits"] as? Data,
-               (try? JSONDecoder().decode([Limit].self, from: data)) != nil {
-                defaults.set(data, forKey: "limits")
+        if CommandLine.arguments.contains("--json") {
+            let now = Date()
+            let snapshot = Discovery.scan(forceRemote: true)
+            if let data = Export.encode(snapshot, at: now),
+               let text = String(data: data, encoding: .utf8) {
+                print(text)
+                exit(0)
             }
-            defaults.set(true, forKey: "checkedOriginalLimits")
+            exit(1)
+        }
+        if CommandLine.arguments.contains("--check") {
+            let now = Date()
+            let snapshot = Discovery.scan(forceRemote: true)
+            let codexLimits = snapshot.sections.first(where: { $0.id == "codex" })?.limits ?? []
+            for agent in snapshot.agents { print(agent.id, agent.detail) }
+            print("Menu:", Usage.label(codexLimits, at: now))
+            for section in snapshot.sections {
+                let tag = section.badge.map { " [\($0)]" } ?? ""
+                print("\(section.title)\(tag):")
+                for limit in section.limits {
+                    print(" ", limit.name, "\(Int(limit.left.rounded()))%", countdown(limit.reset, now))
+                }
+                if let note = section.note, section.limits.isEmpty {
+                    print("  note:", note)
+                }
+            }
+            let hasAny = snapshot.sections.contains { !$0.limits.isEmpty }
+            exit(hasAny ? 0 : 1)
         }
     }
 
@@ -308,11 +718,13 @@ struct Quota: App {
             Panel(usage: usage)
         } label: {
             Image(systemName: "gauge.with.dots.needle.67percent")
-            Text(Usage.label(usage.snapshot.sections.first?.limits ?? [], at: usage.now))
+            Text(Usage.label(usage.snapshot.sections.first(where: { $0.id == "codex" })?.limits ?? [], at: usage.now))
                 .monospacedDigit()
         }.menuBarExtraStyle(.window)
     }
 }
+
+// MARK: - Liquid Glass Views
 
 private struct ClearWindow: NSViewRepresentable {
     final class Backdrop: NSView {
@@ -327,287 +739,175 @@ private struct ClearWindow: NSViewRepresentable {
     func updateNSView(_ view: Backdrop, context: Context) {}
 }
 
-private extension View {
-    func insetSurface() -> some View {
-        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
-        return padding(13)
-            .background(.primary.opacity(0.045), in: shape)
-            .overlay(shape.strokeBorder(.white.opacity(0.16), lineWidth: 0.7))
-    }
-}
-
 struct Panel: View {
-    @AppStorage("limits") var saved = Data()
     @ObservedObject var usage: Usage
-    var snapshot: Snapshot { usage.snapshot }
-    var busy: Bool { usage.busy }
-    var now: Date { usage.now }
-    @State private var editing: Limit?
+    @State private var expandedSectionIDs: Set<String> = ["codex", "copilot"]
+    @State private var showAgents = false
     @State private var login = SMAppService.mainApp.status == .enabled
     @State private var message = ""
-    var limits: [Limit] {
-        let items = (try? JSONDecoder().decode([Limit].self, from: saved)) ?? []
-        return items.map { $0.current(now) }.sorted { $0.reset < $1.reset }
-    }
-
-    func store(_ items: [Limit]) {
-        do {
-            saved = try JSONEncoder().encode(items)
-            editing = nil
-        } catch { message = error.localizedDescription }
-    }
 
     var body: some View {
-        VStack(spacing: 12) {
+        let agents = usage.snapshot.agents
+        VStack(spacing: 10) {
             HStack {
-                Image(systemName: "gauge.with.dots.needle.67percent").font(.title2).foregroundStyle(.teal)
-                Text(editing == nil ? "Quota" : "Subscription limit").font(.title2.bold())
+                Text("Agent Quotas").font(.subheadline.weight(.semibold))
                 Spacer()
-                if editing == nil {
-                    Button { usage.refresh() } label: { Image(systemName: "arrow.clockwise") }
-                        .buttonStyle(.glass).buttonBorderShape(.circle)
-                        .disabled(busy).help("Refresh Codex")
-                    Button { editing = Limit() } label: { Label("Add limit", systemImage: "plus") }
-                        .buttonStyle(.glassProminent).tint(.teal)
-                }
+                Button { usage.refresh(forceRemote: true) } label: { Image(systemName: "arrow.clockwise") }
+                    .disabled(usage.busy).help("Refresh all coding agents")
+                Menu {
+                    Toggle("Open at login", isOn: Binding(get: { login }, set: changeLogin))
+                } label: {
+                    Image(systemName: "gearshape")
+                }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
             }
-            if let item = editing {
-                Editor(
-                    item: item,
-                    exists: limits.contains { $0.id == item.id },
-                    cancel: { editing = nil },
-                    save: { change in store(limits.filter { $0.id != item.id } + [change]) },
-                    delete: { store(limits.filter { $0.id != item.id }) }
-                )
+            .buttonStyle(.plain).foregroundStyle(.secondary)
+
+            if usage.snapshot.sections.isEmpty {
+                Text(usage.busy ? "Scanning…" : "No quota readings available")
+                    .font(.callout).foregroundStyle(.secondary)
             } else {
-                VStack(spacing: 10) {
-                        if snapshot.sections.isEmpty {
-                            Text(busy ? "Reading app quotas…" : "No local or connected app quotas found.")
-                                .foregroundStyle(.secondary)
-                                .padding(12)
-                        }
-                        ForEach(snapshot.sections) { section in
-                            ProviderCard(section: section, now: now, busy: busy)
-                        }
-                        if limits.isEmpty {
-                            VStack(spacing: 6) {
-                                Button("Add a subscription to track manually") { editing = Limit() }
-                                    .buttonStyle(.link)
-                                if !snapshot.manualOnlyApps.isEmpty {
-                                    Text("No public quota API: \(snapshot.manualOnlyApps.joined(separator: ", "))")
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                }
-                            }.padding(.vertical, 4)
-                        } else {
-                            VStack(spacing: 4) {
-                                HStack {
-                                    Text("Manual limits").font(.headline)
-                                    Spacer()
-                                    Text("Resets in").font(.caption).foregroundStyle(.secondary)
-                                }
-                                ScrollView {
-                                ForEach(limits) { item in
-                                    Button { editing = item } label: {
-                                        HStack {
-                                            Meter(limit: item, now: now, automatic: false)
-                                            Image(systemName: "chevron.right").foregroundStyle(.tertiary)
-                                        }.frame(height: 52).contentShape(Rectangle())
-                                    }.buttonStyle(.plain)
-                                    .contextMenu {
-                                        Button("Edit limit") { editing = item }
-                                        ForEach([100, 75, 50, 25, 0], id: \.self) { percentage in
-                                            Button("Set to \(percentage)% left") {
-                                                var updated = item
-                                                updated.left = Double(percentage)
-                                                store(limits.map { $0.id == item.id ? updated : $0 })
-                                            }
+                ScrollView {
+                    VStack(spacing: 8) {
+                        ForEach(usage.snapshot.sections) { section in
+                            ProviderRow(
+                                section: section,
+                                now: usage.now,
+                                expanded: expandedSectionIDs.contains(section.id),
+                                toggle: {
+                                    withAnimation(.easeInOut(duration: 0.16)) {
+                                        if expandedSectionIDs.contains(section.id) {
+                                            expandedSectionIDs.remove(section.id)
+                                        } else {
+                                            expandedSectionIDs.insert(section.id)
                                         }
                                     }
                                 }
-                                }.frame(height: CGFloat(min(limits.count, 4)) * 60)
-                            }.insetSurface()
+                            )
                         }
                     }
+                }.frame(maxHeight: 280)
+            }
+
+            if !agents.isEmpty {
                 Divider()
-                HStack {
-                    Toggle("Open at login", isOn: Binding(get: { login }, set: changeLogin)).toggleStyle(.switch).fixedSize()
-                    Spacer()
-                    Button("Quit Quota") { NSApp.terminate(nil) }.buttonStyle(.glass).keyboardShortcut("q")
-                }.controlSize(.small)
+                DisclosureGroup(isExpanded: $showAgents) {
+                    ScrollView {
+                        VStack(spacing: 0) {
+                            ForEach(agents) { agent in
+                                HStack {
+                                    Text(agent.id)
+                                    Spacer()
+                                    Text(agent.detail).foregroundStyle(.secondary)
+                                }.lineLimit(1).frame(height: 24)
+                            }
+                        }
+                    }.frame(height: CGFloat(min(agents.count, 7)) * 24)
+                } label: {
+                    Text("Connected agents · \(agents.count)").foregroundStyle(.secondary)
+                }.font(.callout)
             }
             if !message.isEmpty {
                 Text(message).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
             }
         }
-        .padding(18).frame(width: 420)
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+        .padding(14).frame(width: 320)
+        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 21, style: .continuous))
         .background(ClearWindow())
-        .onAppear { usage.refresh() }
-
+        .onAppear { showAgents = false; usage.refresh(forceRemote: false) }
     }
 
     func changeLogin(_ enabled: Bool) {
         do {
             if enabled { try SMAppService.mainApp.register() }
             else { try SMAppService.mainApp.unregister() }
-            message = SMAppService.mainApp.status == .requiresApproval ? "Approve Quota in System Settings → Login Items." : ""
+            message = SMAppService.mainApp.status == .requiresApproval ? "Approve Quota Glass in Login Items." : ""
         } catch { message = error.localizedDescription }
         login = SMAppService.mainApp.status == .enabled
     }
 }
 
-struct ProviderCard: View {
+struct ProviderRow: View {
     let section: ProviderSection
     let now: Date
-    let busy: Bool
+    let expanded: Bool
+    let toggle: () -> Void
+
+    private var summaryLimit: Limit? {
+        section.limits.first(where: { $0.name == "Weekly" }) ?? section.limits.first
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            HStack(spacing: 6) {
-                Text(section.title).font(.headline)
-                if let badge = section.badge {
-                    Text(badge)
-                        .font(.caption2.weight(.medium))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(.quaternary, in: Capsule())
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                if let stamp = section.stamp {
-                    Text(stamp.formatted(.relative(presentation: .named)))
-                        .font(.caption).foregroundStyle(.secondary)
-                }
+        VStack(spacing: 6) {
+            Button(action: toggle) {
+                HStack(spacing: 8) {
+                    Text(section.title).font(.headline).lineLimit(1)
+                    if let badge = section.badge {
+                        Text(badge)
+                            .font(.caption2.weight(.medium))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(.primary.opacity(0.08), in: Capsule())
+                            .foregroundStyle(.secondary)
+                    }
+                    Meter(limit: summaryLimit, now: now)
+                    Image(systemName: "chevron.right").font(.caption2.bold())
+                        .foregroundStyle(.secondary).rotationEffect(.degrees(expanded ? 90 : 0))
+                }.padding(.vertical, 3).contentShape(Rectangle())
             }
-            ForEach(section.limits) { limit in
-                Meter(limit: limit, now: now, automatic: true)
-            }
-            ForEach(section.metrics) { metric in
-                HStack {
-                    Text(metric.label).font(.subheadline)
-                    Spacer()
-                    Text(metric.value).font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
+            .buttonStyle(.plain)
+
+            if expanded {
+                VStack(spacing: 7) {
+                    if section.limits.isEmpty {
+                        Text(section.note ?? "No current reading")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    } else {
+                        ForEach(section.limits) { limit in
+                            HStack {
+                                Text(limit.name).lineLimit(1)
+                                Spacer()
+                                if limit.unlimited {
+                                    Text("Unlimited").fontWeight(.semibold).foregroundStyle(.mint)
+                                } else if limit.reset > now {
+                                    Text("\(Int(limit.left.rounded()))%")
+                                        .fontWeight(.semibold)
+                                    Text(countdown(limit.reset, now))
+                                        .frame(width: 72, alignment: .trailing)
+                                        .foregroundStyle(.secondary)
+                                        .help(limit.reset.formatted())
+                                } else {
+                                    Text("Reset due").foregroundStyle(.secondary)
+                                }
+                            }.font(.callout).monospacedDigit()
+                        }
+                    }
+                    if let stamp = section.stamp {
+                        Text("Recorded " + stamp.formatted(.relative(presentation: .named)))
+                            .font(.caption2).foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                 }
-            }
-            if let note = section.note, section.limits.isEmpty && section.metrics.isEmpty {
-                Text(busy ? "Refreshing…" : note)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                .padding(10)
+                .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
             }
         }
-        .insetSurface()
     }
 }
 
 struct Meter: View {
-    let limit: Limit
+    let limit: Limit?
     let now: Date
-    let automatic: Bool
-    var body: some View {
-        let stale = automatic && limit.reset <= now
-        let color: Color = limit.unlimited ? .mint : limit.left <= 10 ? .red : limit.left <= 30 ? .orange : .mint
-        VStack(spacing: 5) {
-            HStack {
-                Text(limit.name).lineLimit(1).fontWeight(.medium)
-                Spacer()
-                if limit.unlimited {
-                    Text("Unlimited").fontWeight(.semibold).foregroundStyle(.mint)
-                } else if stale {
-                    Text("Awaiting usage update").font(.caption).foregroundStyle(.secondary)
-                } else {
-                    Text("\(Int(limit.left.rounded()))% left").fontWeight(.semibold).foregroundStyle(color)
-                    Text(countdown(limit.reset, now)).frame(width: 74, alignment: .trailing).foregroundStyle(.secondary)
-                }
-            }.monospacedDigit()
-            ProgressView(value: stale ? 0 : limit.left, total: 100).tint(color)
-        }.help("Reset " + limit.reset.formatted())
-    }
-}
-
-struct Editor: View {
-    @State var item: Limit
-    let exists: Bool
-    let cancel: () -> Void
-    let save: (Limit) -> Void
-    let delete: () -> Void
-    @State private var confirming = false
-
-    private let presets: [(label: String, name: String, period: Schedule)] = [
-        ("DeepSeek", "DeepSeek", .daily)
-    ]
 
     var body: some View {
-        VStack(spacing: 14) {
-            if !exists {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(presets, id: \.name) { preset in
-                            Button(preset.label) {
-                                let now = Date()
-                                item.name = preset.name
-                                item.period = preset.period
-                                item.left = 100
-                                item.reset = preset.period.next(from: now, after: now)
-                                item.monthlyAnchor = nil
-                            }
-                            .buttonStyle(.glass)
-                            .controlSize(.small)
-                        }
-                    }
-                }
-            }
-            TextField("Subscription or limit name", text: $item.name)
-            HStack {
-                Slider(value: $item.left, in: 0...100, step: 1)
-                Text("\(Int(item.left))% left").monospacedDigit().frame(width: 64)
-                Stepper("Remaining percentage", value: $item.left, in: 0...100).labelsHidden()
-            }
-            DatePicker("Next reset", selection: $item.reset)
-            if item.reset <= Date() {
-                Text("Choose a future reset time to save.").foregroundStyle(.orange)
-            }
-            Picker("Repeat", selection: $item.period) {
-                ForEach(Schedule.allCases, id: \.self) { period in
-                    Text(period.label).tag(period)
-                }
-            }
-            .onChange(of: item.period) { _, schedule in
-                if !exists && schedule != .once {
-                    let now = Date()
-                    item.reset = schedule.next(from: now, after: now)
-                }
-            }
-            .onChange(of: item.reset) { _, date in
-                if let anchor = item.monthlyAnchor, Schedule.monthly.next(from: anchor, after: Date()) != date {
-                    item.monthlyAnchor = nil
-                }
-            }
-            if item.period != .once {
-                Button("Start a full cycle now") {
-                    let now = Date()
-                    item.left = 100
-                    item.reset = item.period.next(from: now, after: now)
-                    if item.period == .monthly { item.monthlyAnchor = now }
-                }
-                Text("Remaining usage returns to 100% at each reset.").font(.caption).foregroundStyle(.secondary)
-            }
-            HStack {
-                if exists {
-                    Button(confirming ? "Confirm removal" : "Remove", role: .destructive) {
-                        if confirming { delete() } else { confirming = true }
-                    }
-                }
-                Spacer()
-                Button("Cancel", action: cancel).buttonStyle(.glass).keyboardShortcut(.cancelAction)
-                Button("Save") {
-                    item.name = item.name.trimmingCharacters(in: .whitespacesAndNewlines)
-                    item.monthlyAnchor = item.period == .monthly ? item.monthlyAnchor ?? item.reset : nil
-                    save(item)
-                }.buttonStyle(.glassProminent).keyboardShortcut(.defaultAction)
-                    .disabled(item.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || item.reset <= Date())
-            }
+        if let limit, limit.unlimited || limit.reset > now {
+            let tint: Color = limit.unlimited ? .mint : limit.left <= 10 ? .red : limit.left <= 30 ? .orange : .mint
+            ProgressView(value: limit.unlimited ? 100 : limit.left, total: 100).tint(tint).controlSize(.small)
+            Text(limit.unlimited ? "∞" : "\(Int(limit.left.rounded()))%").fontWeight(.semibold).monospacedDigit()
+        } else {
+            Spacer()
+            Text("–").font(.callout).foregroundStyle(.secondary)
         }
     }
 }
