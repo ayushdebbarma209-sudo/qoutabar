@@ -118,12 +118,6 @@ func countdown(_ date: Date, _ now: Date) -> String {
     return "\(minutes)m"
 }
 
-func formatTokens(_ count: Int) -> String {
-    if count >= 1_000_000 { return String(format: "%.1fM", Double(count) / 1_000_000) }
-    if count >= 1_000 { return String(format: "%.1fK", Double(count) / 1_000) }
-    return "\(count)"
-}
-
 func parseISO8601(_ value: String) -> Date? {
     let fractional = ISO8601DateFormatter()
     fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -138,53 +132,6 @@ func parseISO8601(_ value: String) -> Date? {
     day.timeZone = TimeZone(secondsFromGMT: 0)
     day.dateFormat = "yyyy-MM-dd"
     return day.date(from: value)
-}
-
-func findExecutable(named name: String, extraPaths: [String] = []) -> String? {
-    let manager = FileManager.default
-    let pathEntries = (ProcessInfo.processInfo.environment["PATH"] ?? "")
-        .split(separator: ":")
-        .map { String($0) + "/" + name }
-    for candidate in extraPaths + pathEntries {
-        if manager.isExecutableFile(atPath: candidate) {
-            return candidate
-        }
-    }
-    return nil
-}
-
-func runCommand(_ executable: String, arguments: [String], timeout: TimeInterval = 5.0) -> (status: Int32, stdout: Data, stderr: Data) {
-    let process = Process()
-    process.executableURL = URL(fileURLWithPath: executable)
-    process.arguments = arguments
-    var env = ProcessInfo.processInfo.environment
-    let basePath = env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
-    env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + basePath
-    process.environment = env
-
-    let outPipe = Pipe()
-    let errPipe = Pipe()
-    process.standardOutput = outPipe
-    process.standardError = errPipe
-
-    do {
-        try process.run()
-    } catch {
-        return (-1, Data(), Data(error.localizedDescription.utf8))
-    }
-
-    let semaphore = DispatchSemaphore(value: 0)
-    process.terminationHandler = { _ in semaphore.signal() }
-
-    if semaphore.wait(timeout: .now() + timeout) == .timedOut {
-        process.terminate()
-        _ = semaphore.wait(timeout: .now() + 0.5)
-        return (-2, Data(), Data("Timed out".utf8))
-    }
-
-    let stdout = outPipe.fileHandleForReading.readDataToEndOfFile()
-    let stderr = errPipe.fileHandleForReading.readDataToEndOfFile()
-    return (process.terminationStatus, stdout, stderr)
 }
 
 // MARK: - Codex Provider
