@@ -536,11 +536,10 @@ enum Discovery {
         }
     }
 
-    static func scan(cachedRemote: [String: ProviderSection] = [:], forceRemote: Bool = true) -> Snapshot {
+    static func scan(codex: ProviderSection = CodexReader.read(), cachedRemote: [String: ProviderSection] = [:], forceRemote: Bool = true) -> Snapshot {
         let now = Date()
         var sections: [ProviderSection] = []
 
-        let codex = CodexReader.read()
         if codex.isAvailable { sections.append(codex) }
 
         let copilot: ProviderSection
@@ -658,8 +657,13 @@ final class Usage: ObservableObject {
         busy = true
         let remoteCache = cachedRemote
         Task {
+            let codex = await Task.detached(priority: .utility) { CodexReader.read() }.value
+            if codex.isAvailable {
+                snapshot.sections.removeAll { $0.id == "codex" }
+                snapshot.sections.insert(codex, at: 0)
+            }
             let result = await Task.detached(priority: .utility) {
-                Discovery.scan(cachedRemote: remoteCache, forceRemote: forceRemote)
+                Discovery.scan(codex: codex, cachedRemote: remoteCache, forceRemote: forceRemote)
             }.value
             snapshot = result
             for section in result.sections where section.id == "copilot" {
@@ -717,9 +721,10 @@ struct Quota: App {
         MenuBarExtra {
             Panel(usage: usage)
         } label: {
-            Image(systemName: "gauge.with.dots.needle.67percent")
-            Text(Usage.label(usage.snapshot.sections.first(where: { $0.id == "codex" })?.limits ?? [], at: usage.now))
-                .monospacedDigit()
+            let limits = usage.snapshot.sections.first { $0.id == "codex" }?.limits ?? []
+            let gauge = Image(systemName: "gauge.with.dots.needle.67percent")
+            Text("\(gauge) \(Usage.label(limits, at: usage.now))").monospacedDigit()
+                .help("Quota Bar N · Weekly Codex allowance remaining")
         }.menuBarExtraStyle(.window)
     }
 }
@@ -750,12 +755,17 @@ struct Panel: View {
         let agents = usage.snapshot.agents
         VStack(spacing: 10) {
             HStack {
-                Text("Agent Quotas").font(.subheadline.weight(.semibold))
+                Text("Quota Bar N").font(.subheadline.weight(.semibold))
                 Spacer()
                 Button { usage.refresh(forceRemote: true) } label: { Image(systemName: "arrow.clockwise") }
                     .disabled(usage.busy).help("Refresh all coding agents")
                 Menu {
                     Toggle("Open at login", isOn: Binding(get: { login }, set: changeLogin))
+                    Divider()
+                    Button("Quit Quota Bar N") {
+                        NSApp.terminate(nil)
+                    }
+                    .keyboardShortcut("q", modifiers: .command)
                 } label: {
                     Image(systemName: "gearshape")
                 }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
@@ -766,26 +776,11 @@ struct Panel: View {
                 Text(usage.busy ? "Scanning…" : "No quota readings available")
                     .font(.callout).foregroundStyle(.secondary)
             } else {
-                ScrollView {
-                    VStack(spacing: 8) {
-                        ForEach(usage.snapshot.sections) { section in
-                            ProviderRow(
-                                section: section,
-                                now: usage.now,
-                                expanded: expandedSectionIDs.contains(section.id),
-                                toggle: {
-                                    withAnimation(.easeInOut(duration: 0.16)) {
-                                        if expandedSectionIDs.contains(section.id) {
-                                            expandedSectionIDs.remove(section.id)
-                                        } else {
-                                            expandedSectionIDs.insert(section.id)
-                                        }
-                                    }
-                                }
-                            )
-                        }
-                    }
-                }.frame(maxHeight: 280)
+                ViewThatFits(in: .vertical) {
+                    quotaRows.fixedSize(horizontal: false, vertical: true)
+                    ScrollView { quotaRows }.frame(height: 300)
+                }
+                .frame(maxHeight: 300)
             }
 
             if !agents.isEmpty {
@@ -816,11 +811,32 @@ struct Panel: View {
         .onAppear { showAgents = false; usage.refresh(forceRemote: false) }
     }
 
+    private var quotaRows: some View {
+        VStack(spacing: 8) {
+            ForEach(usage.snapshot.sections) { section in
+                ProviderRow(
+                    section: section,
+                    now: usage.now,
+                    expanded: expandedSectionIDs.contains(section.id),
+                    toggle: {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            if expandedSectionIDs.contains(section.id) {
+                                expandedSectionIDs.remove(section.id)
+                            } else {
+                                expandedSectionIDs.insert(section.id)
+                            }
+                        }
+                    }
+                )
+            }
+        }
+    }
+
     func changeLogin(_ enabled: Bool) {
         do {
             if enabled { try SMAppService.mainApp.register() }
             else { try SMAppService.mainApp.unregister() }
-            message = SMAppService.mainApp.status == .requiresApproval ? "Approve Quota Glass in Login Items." : ""
+            message = SMAppService.mainApp.status == .requiresApproval ? "Approve Quota Bar N in Login Items." : ""
         } catch { message = error.localizedDescription }
         login = SMAppService.mainApp.status == .enabled
     }
@@ -866,13 +882,13 @@ struct ProviderRow: View {
                     } else {
                         ForEach(section.limits) { limit in
                             HStack {
-                                Text(limit.name).lineLimit(1)
+                                Text(limit.name).lineLimit(1).truncationMode(.middle)
                                 Spacer()
                                 if limit.unlimited {
                                     Text("Unlimited").fontWeight(.semibold).foregroundStyle(.mint)
                                 } else if limit.reset > now {
                                     Text("\(Int(limit.left.rounded()))%")
-                                        .fontWeight(.semibold)
+                                        .fontWeight(.semibold).fixedSize()
                                     Text(countdown(limit.reset, now))
                                         .frame(width: 72, alignment: .trailing)
                                         .foregroundStyle(.secondary)

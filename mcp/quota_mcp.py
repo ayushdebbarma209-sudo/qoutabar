@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-dependency MCP stdio server exposing Quota Glass data to coding agents."""
+"""Zero-dependency MCP stdio server exposing Quota Bar N data to coding agents."""
 
 import json
 import os
@@ -10,6 +10,8 @@ import time
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 QUOTA_BINS = [
+    REPO_ROOT / "build" / "Quota Bar N.app" / "Contents" / "MacOS" / "QuotaBarN",
+    pathlib.Path("/Applications/Quota Bar N.app/Contents/MacOS/QuotaBarN"),
     REPO_ROOT / "build" / "Quota Glass.app" / "Contents" / "MacOS" / "QuotaGlass",
     REPO_ROOT / "Quota" / "Quota Glass.app" / "Contents" / "MacOS" / "QuotaGlass",
     pathlib.Path("/Applications/Quota Glass.app/Contents/MacOS/QuotaGlass"),
@@ -47,7 +49,7 @@ def load_snapshot(refresh=False):
 
     if CACHE_FILE.is_file():
         return json.loads(CACHE_FILE.read_text(encoding="utf-8"))
-    raise RuntimeError("Quota Glass binary and snapshot cache were not found.")
+    raise RuntimeError("Quota Bar N binary and snapshot cache were not found.")
 
 
 def evaluate_agent_availability(snapshot, agent_query=""):
